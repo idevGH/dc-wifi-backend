@@ -1,8 +1,9 @@
 import express from "express";
 import mongoose from "mongoose";
+import * as XLSX from "xlsx";
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: "10mb" }));
 
 const PORT = process.env.PORT || 3000;
 const MONGODB_URI = process.env.MONGODB_URI;
@@ -25,6 +26,8 @@ const voucherSchema = new mongoose.Schema(
     planName: String,
     devices: Number,
     status: String,
+    batchLabel: String,
+    importedAt: Date,
     assignedToPhone: String,
     assignedReference: String,
     assignedAt: Date,
@@ -59,6 +62,12 @@ const Transaction =
   mongoose.models.Transaction ||
   mongoose.model("Transaction", transactionSchema, "transactions");
 
+try {
+  await Voucher.collection.createIndex({ code: 1 }, { unique: true });
+} catch (err) {
+  console.warn("Voucher unique index check:", err.message);
+}
+
 app.use("/admin", (req, res, next) => {
   const key = req.header("x-api-key");
   if (!BACKEND_API_KEY || key !== BACKEND_API_KEY) {
@@ -68,13 +77,112 @@ app.use("/admin", (req, res, next) => {
 });
 
 const PLAN_LABELS = {
-  "1h-1d": { plan: "1 Hour", devices: 1 },
-  "1h-2d": { plan: "1 Hour Duo", devices: 2 },
-  "24h-1d": { plan: "1 Day (24 Hours)", devices: 1 },
-  "24h-2d": { plan: "1 Day Duo", devices: 2 },
-  "720h-1d": { plan: "1 Month (30 Days)", devices: 1 },
-  "720h-2d": { plan: "1 Month Duo", devices: 2 },
+  "1h-1d": { plan: "1 Hour", devices: 1, planHours: 1 },
+  "1h-2d": { plan: "1 Hour Duo", devices: 2, planHours: 1 },
+  "24h-1d": { plan: "1 Day (24 Hours)", devices: 1, planHours: 24 },
+  "24h-2d": { plan: "1 Day Duo", devices: 2, planHours: 24 },
+  "720h-1d": { plan: "1 Month (30 Days)", devices: 1, planHours: 720 },
+  "720h-2d": { plan: "1 Month Duo", devices: 2, planHours: 720 },
 };
+
+function extractCodesFromWorkbookBase64(base64) {
+  const cleaned = String(base64 || "").replace(/^data:.*;base64,/, "");
+  const buf = Buffer.from(cleaned, "base64");
+  const wb = XLSX.read(buf, { type: "buffer" });
+  const firstSheet = wb.Sheets[wb.SheetNames[0]];
+  if (!firstSheet) return [];
+
+  const rows = XLSX.utils.sheet_to_json(firstSheet, { header: 1, defval: "" });
+  const codes = [];
+
+  for (const row of rows) {
+    for (const cell of row) {
+      const val = String(cell ?? "").trim();
+      if (!val) continue;
+      if (/^(code|voucher|voucher_?code|pin|token)$/i.test(val)) continue;
+      codes.push(val);
+    }
+  }
+
+  return [...new Set(codes)];
+}
+
+app.post("/admin/import-vouchers", async (req, res) => {
+  try {
+    const {
+      planId,
+      planName,
+      planHours,
+      devices,
+      fileBase64,
+      codes: rawCodes,
+      batchLabel,
+    } = req.body || {};
+
+    const catalog = PLAN_LABELS[planId];
+    if (!catalog && !planId) {
+      return res.status(400).json({ error: "Invalid or missing planId." });
+    }
+
+    const resolvedPlan = {
+      planId: catalog ? planId : String(planId).trim(),
+      planName: planName || catalog?.plan || String(planId).trim(),
+      planHours: Number(planHours ?? catalog?.planHours ?? 0),
+      devices: Number(devices ?? catalog?.devices ?? 1),
+    };
+
+    const codes =
+      Array.isArray(rawCodes) && rawCodes.length
+        ? [...new Set(rawCodes.map((c) => String(c).trim()).filter(Boolean))]
+        : fileBase64
+          ? extractCodesFromWorkbookBase64(fileBase64)
+          : [];
+
+    if (!codes.length) {
+      return res
+        .status(400)
+        .json({ error: "No voucher codes found in the file." });
+    }
+
+    const ops = codes.map((code) => ({
+      updateOne: {
+        filter: { code },
+        update: {
+          $setOnInsert: {
+            code,
+            planId: resolvedPlan.planId,
+            planName: resolvedPlan.planName,
+            planHours: resolvedPlan.planHours,
+            devices: resolvedPlan.devices,
+            status: "available",
+            batchLabel: batchLabel || null,
+            importedAt: new Date(),
+            assignedToPhone: null,
+            assignedReference: null,
+            assignedAt: null,
+          },
+        },
+        upsert: true,
+      },
+    }));
+
+    const result = await Voucher.bulkWrite(ops, { ordered: false });
+    const inserted = result.upsertedCount ?? 0;
+    const skippedDuplicates = codes.length - inserted;
+
+    return res.json({
+      ok: true,
+      planId: resolvedPlan.planId,
+      totalParsed: codes.length,
+      inserted,
+      skippedDuplicates,
+    });
+  } catch (err) {
+    return res
+      .status(500)
+      .json({ error: err.message || "Failed to import vouchers." });
+  }
+});
 
 app.post("/admin/vouchers", async (_req, res) => {
   try {
