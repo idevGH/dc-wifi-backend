@@ -22,10 +22,12 @@ const voucherSchema = new mongoose.Schema(
   {
     code: String,
     planId: String,
+    planID: String,
     planHours: Number,
     planName: String,
     devices: Number,
     status: String,
+    sold: { type: Boolean, default: false },
     batchLabel: String,
     importedAt: Date,
     assignedToPhone: String,
@@ -62,10 +64,29 @@ const Transaction =
   mongoose.models.Transaction ||
   mongoose.model("Transaction", transactionSchema, "transactions");
 
+// Ensure unique index on `code`
 try {
   await Voucher.collection.createIndex({ code: 1 }, { unique: true });
 } catch (err) {
   console.warn("Voucher unique index check:", err.message);
+}
+
+// Fix B: Backfill `sold: false` onto any existing available vouchers missing it
+try {
+  const backfill = await Voucher.updateMany(
+    {
+      $or: [{ status: "available" }, { status: { $exists: false } }],
+      sold: { $exists: false },
+    },
+    { $set: { sold: false } },
+  );
+  if (backfill.modifiedCount > 0) {
+    console.log(
+      `Backfilled sold: false on ${backfill.modifiedCount} existing voucher(s).`,
+    );
+  }
+} catch (err) {
+  console.warn("Voucher sold backfill skipped:", err.message);
 }
 
 app.use("/admin", (req, res, next) => {
@@ -111,6 +132,7 @@ app.post("/admin/import-vouchers", async (req, res) => {
   try {
     const {
       planId,
+      planID,
       planName,
       planHours,
       devices,
@@ -119,21 +141,33 @@ app.post("/admin/import-vouchers", async (req, res) => {
       batchLabel,
     } = req.body || {};
 
-    const catalog = PLAN_LABELS[planId];
-    if (!catalog && !planId) {
+    const resolvedId = String(planID || planId || "").trim();
+    const catalog = PLAN_LABELS[resolvedId];
+    if (!catalog && !resolvedId) {
       return res.status(400).json({ error: "Invalid or missing planId." });
     }
 
     const resolvedPlan = {
-      planId: catalog ? planId : String(planId).trim(),
-      planName: planName || catalog?.plan || String(planId).trim(),
+      planId: resolvedId,
+      planID: resolvedId,
+      planName: planName || catalog?.plan || resolvedId,
       planHours: Number(planHours ?? catalog?.planHours ?? 0),
       devices: Number(devices ?? catalog?.devices ?? 1),
     };
 
     const codes =
       Array.isArray(rawCodes) && rawCodes.length
-        ? [...new Set(rawCodes.map((c) => String(c).trim()).filter(Boolean))]
+        ? [
+            ...new Set(
+              rawCodes
+                .map((c) =>
+                  typeof c === "string"
+                    ? c.trim()
+                    : String(c?.code || "").trim(),
+                )
+                .filter(Boolean),
+            ),
+          ]
         : fileBase64
           ? extractCodesFromWorkbookBase64(fileBase64)
           : [];
@@ -151,10 +185,12 @@ app.post("/admin/import-vouchers", async (req, res) => {
           $setOnInsert: {
             code,
             planId: resolvedPlan.planId,
+            planID: resolvedPlan.planID,
             planName: resolvedPlan.planName,
             planHours: resolvedPlan.planHours,
             devices: resolvedPlan.devices,
             status: "available",
+            sold: false,
             batchLabel: batchLabel || null,
             importedAt: new Date(),
             assignedToPhone: null,
@@ -191,7 +227,9 @@ app.post("/admin/vouchers", async (_req, res) => {
 
     for (const doc of availableDocs) {
       const key =
-        doc.planId || `${doc.planHours || "unknown"}h-${doc.devices || 1}d`;
+        doc.planId ||
+        doc.planID ||
+        `${doc.planHours || "unknown"}h-${doc.devices || 1}d`;
       const meta = PLAN_LABELS[key] || {
         plan: doc.planName || key,
         devices: Number(doc.devices) || 1,
@@ -378,6 +416,7 @@ app.post("/admin/confirm", async (req, res) => {
       {
         $set: {
           status: "assigned",
+          sold: true,
           assignedToPhone: tx.phone || null,
           assignedReference: ref,
           assignedAt: new Date(),
